@@ -1,0 +1,207 @@
+"""
+Keeps the snapshot history up to date. A snapshot starts as "candidate", becomes "good" after 30+ seconds OK
+(or exit 0 / 143) and "bad" if it crashes earlier. A failing container is compared with the last "good" one
+of the same app.
+"""
+
+import os
+from datetime import datetime
+
+import re
+
+import docker
+
+from sentinel.diagnosis import changes
+from sentinel.monitoring import collector, naming
+from sentinel.diagnosis import rules
+from sentinel.storage import store
+
+
+# How long a container must run (and be healthy) before its image is trusted as
+# the "good" version to roll back to. SENTINEL_STABLE_SECONDS overrides it.
+GOOD_AFTER_SECONDS = float(os.environ.get("SENTINEL_STABLE_SECONDS") or 30)
+
+
+def record_start(client, container_id):
+    """
+    Called on every "start" event: save the container's settings.
+    """
+    try:
+        container = client.containers.get(container_id)
+    except docker.errors.NotFound:
+        return
+
+    if naming.is_sentinel_made(container.name):
+        return      # a kept or test container is not one of the user's apps
+
+    key = changes.app_key(container.attrs)
+    build = collector.get_build_steps(client, container.attrs["Image"])
+    data = changes.flatten(container.attrs, build)
+    store.save_snapshot(key, container_id, data)
+
+
+def record_exit(container_id, exit_code):
+    """
+    Called on every "die" event.
+    """
+    if exit_code == 0 or exit_code == 143:
+        store.mark_snapshot(container_id, "good")
+    else:
+        store.mark_snapshot(container_id, "bad")
+
+
+def record_running_containers(client):
+    """
+    When Sentinel starts, containers that are already running have no
+    snapshot yet. Save them as candidates so they can become "good".
+    """
+    # Only a head start for "what changed": if Docker is slow or a container
+    # disappears meanwhile, carry on - watching matters more.
+    try:
+        containers = client.containers.list(ignore_removed=True)
+    except Exception as error:
+        print("[tracker] could not list running containers at start (" + type(error).__name__ +
+              "); they will be tracked from their next start.")
+        return
+    for container in containers:
+        try:
+            record_start(client, container.id)
+        except Exception as error:
+            print("[tracker] skipped " + container.name + " at start (" + type(error).__name__ + ").")
+
+
+def is_running_well(state):
+    """
+    Running, and not failing (or still waiting for) its health check.
+    """
+    if not state["Running"]:
+        return False
+
+    if "Health" in state:
+        if state["Health"]["Status"] != "healthy":
+            return False
+
+    return True
+
+
+def promote_candidates(client):
+    """
+    Called every few seconds: candidates that have been running well for
+    GOOD_AFTER_SECONDS become "good".
+    """
+    now = datetime.now()
+
+    for candidate in store.list_candidates():
+        started = datetime.fromisoformat(candidate["taken_at"])
+        age = (now - started).total_seconds()
+        if age < GOOD_AFTER_SECONDS:
+            continue
+
+        container_id = candidate["container_id"]
+
+        try:
+            container = client.containers.get(container_id)
+        except docker.errors.NotFound:
+            store.mark_snapshot(container_id, "unknown")
+            continue
+
+        state = container.attrs["State"]
+
+        if is_running_well(state):
+            store.mark_snapshot(container_id, "good")
+            keep_good_image(client, candidate["app_key"], container.attrs["Image"])
+        elif not state["Running"]:
+            record_exit(container_id, state["ExitCode"])
+
+
+GOOD_IMAGE_REPOSITORY = "sentinel-good"
+
+
+def good_image_tag(app_key):
+    """
+    "name:demo-app" -> "name-demo-app" (Docker tags allow only [A-Za-z0-9_.-]).
+    """
+    tag = re.sub(r"[^A-Za-z0-9_.-]", "-", app_key).strip(".-")[:128]
+    return tag or "app"
+
+
+def keep_good_image(client, app_key, image_id):
+    """
+    Tag the image of a good run as sentinel-good:<app> so it can still be rolled back to after the user rebuilds the
+    same tag (the containerd image store deletes the old untagged image at once). One copy per app is kept.
+    """
+    try:
+        client.images.get(image_id).tag(GOOD_IMAGE_REPOSITORY, good_image_tag(app_key))
+    except Exception as error:
+        print("[tracker] could not keep the good image of " + app_key + " (" + type(error).__name__ + ").")
+
+
+def find_changes(evidence):
+    """
+    Compare a failing container with the last good run of the same app. Returns a finding, or None when there is
+    no earlier good run (for example the very first run).
+    """
+    good, data = load_runs(evidence)
+    if good is None:
+        return None
+
+    differences = changes.compare(good["data"], data)
+    return changes.explain(differences, evidence, good["taken_at"])
+
+
+def load_runs(evidence):
+    """
+    (last good snapshot, settings of the failing run), or (None, None)
+    when there is nothing to compare with.
+    """
+    app_key = evidence["app_key"]
+    data = evidence["snapshot"]
+
+    if data is None:
+        saved = store.get_snapshot(evidence["id"])
+        if saved is None:
+            return None, None
+        app_key = saved["app_key"]
+        data = saved["data"]
+
+    good = store.last_good_snapshot(app_key)
+    if good is None:
+        return None, None
+
+    return good, data
+
+
+def change_analysis(evidence):
+    """
+    For the recovery decision: the ranked changes since the last good run
+    (rebuild noise removed) and the image ID of that good run.
+    Returns ([], None) when there is no good run to compare with.
+    """
+    good, data = load_runs(evidence)
+    if good is None:
+        return [], None
+
+    differences = changes.remove_rebuild_noise(changes.compare(good["data"], data))
+    ranked = changes.rank(differences, evidence)
+    return ranked, good["data"].get("image.id")
+
+
+def diagnose_with_history(evidence):
+    """
+    The normal rules, plus "what changed since it last worked?" when there is an earlier good run. Real changes
+    replace the generic "not a known pattern" finding.
+    """
+    findings = rules.diagnose(evidence)
+
+    change_finding = find_changes(evidence)
+    if change_finding is None:
+        return findings
+
+    result = [change_finding]
+    for finding in findings:
+        is_generic = finding.get("generic", False)
+        if is_generic and len(change_finding["details"]) > 0:
+            continue
+        result.append(finding)
+
+    return result
