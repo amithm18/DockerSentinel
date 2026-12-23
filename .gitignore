@@ -5,3 +5,23 @@ build/
 dist/
 sentinelenv/
 *.db
+live_test.log
+.~lock.*#
+
+#claude files
+CLAUDE.md
+
+# private settings (webhook address, tokens)
+.env
+frontend/node_modules/
+frontend/dist/
+
+#DOC FILES
+*.pdf
+*.docx
+
+implimented.md
+plan.md
+demo.md
+DockSentinel_Phase1_Review.pptx
+DockSentinel_Phase1_Review.pdf

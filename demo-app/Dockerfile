@@ -1,5 +1,8 @@
-FROM alpine
+
+FROM alpine:latest
+
 WORKDIR /app
-COPY config.txt .
-COPY app.sh .
-CMD ["sh", "app.sh"]
+
+COPY . .
+
+CMD ["app.sh"]
