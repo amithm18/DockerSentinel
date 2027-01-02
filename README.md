@@ -1,359 +1,376 @@
 # DockerSentinel
 
-A lightweight tool that runs on your own computer, watches your Docker containers, and when one fails, tells you **what went wrong** and **what changed since it last worked**.
+Monitor Docker containers on your computer and on registered Linux machines over SSH. Choose a machine in the dashboard to see its containers, diagnose crashes, compare previous runs and review recovery attempts. Sentinel stores the history on the computer running the dashboard.
 
-- Runs locally, needs no server and no account, and sends nothing online.
-- Uses one external library (`docker`). Everything else is Python's standard library.
-- Never changes your containers. It only reads.
+**Start here:** [Install](#install-from-source) · [Run locally](#run-locally) · [Connect another laptop](#connect-another-laptop) · [Demo recovery](#try-a-restart) · [Troubleshooting](#troubleshooting) · [Development](#development)
 
----
-
-## 1. The problem
-
-In small teams there is often no DevOps engineer. When a container that worked yesterday fails today, Docker only shows something like:
-
-```
-Exited (1) 3 seconds ago
-```
-
-The developer then has to dig through `docker logs` and `docker inspect` and guess what changed: the Dockerfile, an environment variable, a port, a file?
-
-**DockerSentinel answers that automatically:**
-
-```
-╭─ #5  CRASHED ──────────────────────────────────────────── 02:03:50 ─╮
-│ demo-app  ·  demo-app  ·  exit 1                                    │
-├─────────────────────────────────────────────────────────────────────┤
-│ ✖ PROBLEM                                                           │
-│   It worked at 02:03. Since then 1 setting(s) changed,              │
-│   most likely cause first:                                          │
-│     • Dockerfile step REMOVED:  COPY config.txt .                   │
-│ ✔ SOLUTION                                                          │
-│   Your Dockerfile no longer has 'COPY config.txt .'.                │
-│   Add it back and rebuild the image.                                │
-├─────────────────────────────────────────────────────────────────────┤
-│ LAST LOGS                                                           │
-│   Error: config.txt not found                                       │
-╰─────────────────────────────────────────────────────────────────────╯
-```
-
----
-
-## 2. Architecture
-
-```
-                         ┌──────────────────────────┐
-   you:  docker build    │      Docker daemon        │
-         docker run ───► │  (manages all containers) │
-                         └────────────┬─────────────┘
-                                      │  events  +  inspect / logs / image history
-                                      ▼
-┌───────────────────────────── DockerSentinel ──────────────────────────────┐
-│                                                                           │
-│   collector.py ──── finds problems and collects evidence                  │
-│        │                                                                  │
-│        ├──► tracker.py ── saves a snapshot of every run (good or bad)     │
-│        │                                                                  │
-│        ├──► rules.py ──── "HOW did it fail?"  (exit code, error text)     │
-│        │                                                                  │
-│        └──► changes.py ── "WHAT CHANGED since it last worked?"            │
-│                     │                                                     │
-│                     ▼                                                     │
-│              store.py ──── SQLite file: ~/.docker-sentinel/sentinel.db    │
-│                     │                                                     │
-│                     ▼                                                     │
-│              ticket.py ─── prints the ticket in the terminal              │
-│                                                                           │
-│   cli.py ── the commands: watch / check / history / demo                  │
-└───────────────────────────────────────────────────────────────────────────┘
-```
-
-### What each file does
-
-| File | Job |
-|---|---|
-| `collector.py` | Talks to Docker. Listens to events and collects evidence (state, exit code, logs, settings). |
-| `tracker.py` | Saves a snapshot of each run and marks it **good** (ran fine) or **bad** (crashed). |
-| `rules.py` | Explains **how** a container failed, from its exit code and error messages. |
-| `changes.py` | The core algorithm: compares the failing run with the last good run. |
-| `store.py` | Saves tickets and snapshots in a local SQLite database. |
-| `ticket.py` | Draws the ticket in the terminal (colors and a box, plain Python). |
-| `cli.py` | The `sentinel` command and its sub-commands. |
-| `demo.py` | `sentinel demo`, a 10-second self-running demonstration. |
-
----
-
-## 3. How it collects data
-
-DockerSentinel is a **normal Docker client**, just like the `docker` command. It does not sit between you and Docker, so Docker keeps working even if Sentinel stops.
-
-It collects data in three ways:
-
-| How | When | Catches |
+| Mode | What it does | What it can change |
 |---|---|---|
-| **Docker events** (live stream) | Instantly | `start`, `die`, `oom`, `kill`, `health_status` |
-| **Scan every 5 seconds** | Background thread | Containers that **failed to start**. Docker sends no event for these. |
-| **Reading container details** | When something happens | `docker inspect`, `docker logs`, `docker image history` |
+| Local monitoring | Watches the Docker Engine selected by your environment | Monitor only diagnoses and saves history |
+| Local recovery | Uses diagnosis rules and supported recovery playbooks | Can restart, adjust memory or roll back, depending on the failure |
+| SSH monitoring | Watches one or more registered destinations and retries independently | Read-only Docker monitoring |
+| SSH recovery in the GUI | Confirms a manual restart or watches for a new crash | Starts an eligible exited container on the selected machine |
 
-### What it reads about a container
+The project is in alpha. Live recovery has been exercised through SSH on one Ubuntu laptop. Verification on two independent Docker Engines is pending.
 
-| Data | From | Used for |
-|---|---|---|
-| Exit code, OOM flag, error message | `docker inspect` → `State` | How it failed |
-| Last 30 log lines | `docker logs` | Why it failed |
-| Env vars, ports, mounts, command, memory limit | `docker inspect` → `Config`, `HostConfig` | What changed |
-| Dockerfile steps + file fingerprints | `docker image history` + image layers | What changed in the build |
+## How it works
 
-Env var **values are never stored**, only a short fingerprint (SHA-256 hash). That's enough to tell whether a value changed without saving passwords.
+1. **Select a machine.** The GUI lists local Docker and registered SSH destinations. Selecting a machine loads its current containers. Start monitoring to capture new failures.
+2. **Detect a failure.** Sentinel listens for Docker events and periodically checks for containers that failed to start. Each SSH watcher retries its connection independently.
+3. **Diagnose the problem.** Sentinel gathers available Docker state, exit codes and recent logs. When a good snapshot exists for the same application on that machine, Sentinel compares settings to explain what changed.
+4. **Save a ticket.** Open **Recovery reports** for the diagnosis and suggested fix. Machine IDs keep histories separate even when container names match.
+5. **Verify recovery.** If you authorize an SSH restart, Sentinel checks the target, starts the exited container and observes it for four seconds. The recovery history records the result. Use **Event log** for connection changes.
 
----
+## Install from source
 
-## 4. How it works, step by step
+Use a Linux terminal. Laptop A runs Python, Sentinel and your browser. Laptop B runs Docker and an SSH server. You can start with just laptop A.
 
-### 4.1 The life of a snapshot
+### 1. Prepare Ubuntu
 
-```
- container starts ──► snapshot saved as "candidate"
-                             │
-          ┌──────────────────┼──────────────────────┐
-          ▼                  ▼                      ▼
-   runs 15 s fine     exits with code 0       crashes early
-          │                  │                      │
-          ▼                  ▼                      ▼
-       "good"             "good"                 "bad"  ──► compare with last "good"
-```
-
-### 4.2 Recognizing "the same app"
-
-Every `docker run` creates a **new container ID**, so Sentinel uses a stable name instead:
-
-1. Docker Compose project + service, e.g. `shop/api`
-2. otherwise the container name, e.g. `demo-app`
-3. otherwise the image name, if Docker made up a random container name
-
-### 4.3 The "what changed" algorithm
-
-**Step 1: Flatten.** The nested `docker inspect` output becomes simple `key → value` pairs:
-
-```
-env.API_KEY               = hash:f7059728b631
-port.80/tcp               = 8080
-mount./app/config         = /home/me/config
-command                   = sh app.sh
-build: COPY config.txt .  = 3fa21c09e8b1      ← fingerprint of the files this step copied
-build: COPY app.sh .      = 91bd02aa7c55
-```
-
-**Step 2: Compare.** Diff the last good snapshot against the failing one:
-
-| Kind | Meaning |
-|---|---|
-| **removed** | was there before, missing now (e.g. a Dockerfile line was deleted) |
-| **changed** | same key, different value (e.g. you edited `app.sh`, so its fingerprint changed) |
-| **added** | new key |
-
-**Step 3: Rank.** Each change gets a score, so the most likely cause comes first:
-
-| Change | Base score |
-|---|---|
-| Env var removed / Dockerfile step removed | 5 |
-| Copied files changed / mount changed | 4 |
-| Command or memory limit changed | 3 |
-| Port or other setting changed | 2 |
-| Something added | 1 |
-
-**Bonus points** when the evidence matches the change. For example, if the error log says `config.txt not found` and the step `COPY config.txt .` was removed, that step gets +5.
-
-**Step 4: Remove rebuild noise.** When one Dockerfile step changes, Docker rebuilds every step after it. Only the **first** change is the real cause, so the later ones are hidden.
-
-**Step 5: Explain.** The top-ranked change becomes the headline of the ticket, with a suggested fix.
-
-### 4.4 Other problems it detects (base rules)
-
-| Situation | How it is detected |
-|---|---|
-| Out of memory | `OOMKilled = true`, or an `oom` event while the container keeps running |
-| Command not found | exit code 127 |
-| Port already in use | "port is already allocated" in Docker's error |
-| Missing file / permission | "no such file or directory" / "permission denied" in the logs |
-| Can't reach a database or API | "connection refused" in the logs |
-| Missing library | "ModuleNotFoundError" / "Cannot find module" in the logs |
-| Crash loop | restart count above 3 |
-| Failing health check | `health_status: unhealthy` event |
-
-User actions such as `docker stop`, `docker kill` and `docker rm -f` are **not** reported as crashes.
-
----
-
-## 5. Installation
-
-### Requirements
-
-- **Python 3.9 or newer**
-- **Docker**, installed and running
-- **Linux only:** your user must be allowed to use Docker:
-  ```bash
-  sudo usermod -aG docker $USER
-  ```
-  Then log out and log in again.
-
-> Tested on Fedora Linux. It should also work on macOS and Windows with Docker Desktop, but that has not been tested yet.
-
-### Install steps
+Install the controller tools. Python 3.9 or newer is required. Use a Python version supported by your installed Docker SDK.
 
 ```bash
-# 1. Get the project (copy the folder, or clone it from git)
+sudo apt update
+sudo apt install -y git python3 python3-venv python3-pip openssh-client
+python3 --version
+```
+
+For local monitoring or the laptop demo, check Docker on laptop A. For remote monitoring, check Docker on laptop B. If Docker is missing on a fresh Ubuntu system, one installation option is:
+
+```bash
+sudo apt install -y docker.io
+sudo systemctl enable --now docker
+```
+
+Keep an existing working Docker installation. Run these checks as the account that will use Docker:
+
+```bash
+docker version
+docker --host unix:///var/run/docker.sock info
+```
+
+Look for the **Server** section. If Docker is running but socket access is denied, an administrator can grant the trusted demo account Docker access with `sudo usermod -aG docker "$USER"`. Membership grants administrative control of that machine. Log out and back in before checking again.
+
+### 2. Install this checkout
+
+For a new checkout, clone the development branch containing the SSH dashboard:
+
+```bash
+git clone --branch feature/ui-redesign https://github.com/amithm18/DockerSentinel.git
 cd DockerSentinel
-
-# 2. Create a virtual environment
-python3 -m venv sentinelenv
-
-# 3. Activate it
-source sentinelenv/bin/activate          # Linux / macOS
-# sentinelenv\Scripts\activate           # Windows
-
-# 4. Install DockerSentinel (also installs the docker library)
-pip install -e .
-
-# 5. Check that it works
-sentinel demo
 ```
 
-### Optional: use `sentinel` from any folder
-
-With [pipx](https://pipx.pypa.io), the command works in every terminal without activating anything:
+If you already have the project, open its folder instead. From the repository root run:
 
 ```bash
-sudo dnf install pipx            # Fedora   (Ubuntu: sudo apt install pipx)
-pipx install -e /path/to/DockerSentinel
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e .
+python -m sentinel --help
 ```
 
-### Commands
+The command list should include `host`, `watch`, `history` and `gui`. The package includes the compiled GUI. Node.js is only needed for frontend development.
 
-| Command | What it does |
-|---|---|
-| `sentinel watch` | Keeps running and prints a ticket for every new problem. **This is the main mode.** |
-| `sentinel check` | Checks all containers once, right now |
-| `sentinel history -n 10` | Shows the last 10 saved tickets |
-| `sentinel demo` | 10-second demonstration with a fake app, no setup needed |
-
-Tickets are saved in `~/.docker-sentinel/sentinel.db`.
-
----
-
-## 6. How to demonstrate it
-
-The `demo-app/` folder contains a tiny app you can break on purpose:
-
-```
-demo-app/
-├── Dockerfile     FROM alpine, COPY config.txt, COPY app.sh, CMD sh app.sh
-├── app.sh         prints "App is running", fails if config.txt is missing
-└── config.txt     mode=production
-```
-
-### Before the demo
+In each new terminal running Sentinel, return to the checkout and activate the environment. Adjust the folder if you cloned elsewhere.
 
 ```bash
-cd DockerSentinel
-source sentinelenv/bin/activate
-docker rm -f demo-app            # remove leftovers from earlier runs
-sentinel check                   # saves old broken containers, so they don't appear during the demo
-cd demo-app
-docker build -t demo-app .       # build once in advance
+cd /path/to/DockerSentinel
+source .venv/bin/activate
 ```
 
-Make sure `demo-app/Dockerfile` is in its working state:
+## Run locally
 
-```dockerfile
-FROM alpine
-WORKDIR /app
-COPY config.txt .
-COPY app.sh .
-CMD ["sh", "app.sh"]
-```
+Start with the simulated demo or launch the dashboard. The demo uses a fake app and takes about ten seconds.
 
-### Live demo
-
-**Terminal 1:** start Sentinel.
 ```bash
+python -m sentinel demo
+python -m sentinel gui
+```
+
+Open the private link printed by the terminal if the browser does not open. The dashboard binds to the controller's loopback address, normally port 8765. Keep the link private. On **Home**, select **This computer**, choose **Monitor only** and start monitoring. Closing the browser tab leaves the server running. Press Ctrl+C in the server terminal to exit.
+
+Choose one of the following alternatives for a terminal-only session or a different launch mode:
+
+```bash
+sentinel gui --start --no-recover    # start local monitoring and disable SSH recovery
+sentinel gui --no-browser --port 8766
+sentinel check                       # inspect once
+sentinel watch --no-recover          # keep watching locally without changing containers
+sentinel history -n 10
+```
+
+Use one watcher per Docker Engine during a demo. The local `sentinel watch` command enables recovery by default. To use local Ansible recovery, install the optional tools first:
+
+```bash
+sudo apt install -y ansible
+ansible-galaxy collection install community.docker
+ansible-playbook --version
 sentinel watch
 ```
 
-**Terminal 2:** run the working version.
+SSH restart uses the Docker SDK through OpenSSH. It does not require Ansible on laptop B.
+
+## Connect another laptop
+
+### On laptop B (the Docker machine)
+
+Connect both laptops to a network where A can reach B. Install and start OpenSSH Server on B. Check the output for the username, LAN address and SSH host fingerprint.
+
 ```bash
-docker run -d --name demo-app demo-app
-docker logs demo-app             # shows "App is running"
+sudo apt install -y openssh-server python3
+sudo systemctl enable --now ssh
+whoami
+hostname -I
+sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+docker --host unix:///var/run/docker.sock info
 ```
 
-**Wait 15 seconds.** Sentinel saves this as the last good run.
+Use B's LAN address, not a Docker bridge address. Allow SSH from A if a firewall or router blocks it. Sentinel uses OpenSSH Unix socket forwarding to reach Docker. Keep the Docker socket private. Across different networks, use an existing private route such as a VPN and substitute its address below.
 
-**Break it.** Delete the line `COPY config.txt .` from the Dockerfile, then:
+### On laptop A (the controller)
+
+Replace the example values with B's username and address. For a single-laptop practice run with SSH enabled, use `REMOTE_USER="$USER"`, `REMOTE_IP=127.0.0.1` and `MACHINE=ubuntu-laptop`.
+
 ```bash
-docker rm -f demo-app
-docker build -t demo-app .
-docker run -d --name demo-app demo-app
+REMOTE_USER=dev
+REMOTE_IP=192.168.1.20
+MACHINE=lab
 ```
 
-**Terminal 1** now shows a ticket: *"Dockerfile step REMOVED: COPY config.txt ."*
+Use an existing key or create a dedicated key once. If the file already exists, keep it. Compare the fingerprint in the first SSH prompt with the one displayed on B before accepting it. The account password installs the public key. The key passphrase unlocks your private key on A.
 
-### More things to break (same three commands each time)
+```bash
+test -f ~/.ssh/sentinel_demo || ssh-keygen -t ed25519 -f ~/.ssh/sentinel_demo
+ssh-copy-id -i ~/.ssh/sentinel_demo.pub "$REMOTE_USER@$REMOTE_IP"
+ssh-add ~/.ssh/sentinel_demo
+ssh -o BatchMode=yes "$REMOTE_USER@$REMOTE_IP" 'python3 --version && docker --host unix:///var/run/docker.sock info --format "{{.ID}}"'
+```
 
-| Edit | Sentinel says |
+If the agent is unavailable, run `eval "$(ssh-agent -s)"` followed by `ssh-add ~/.ssh/sentinel_demo`. Start the GUI from that terminal so it inherits the agent. Register each machine once:
+
+```bash
+python -m sentinel host list
+python -m sentinel host add "$MACHINE" "$REMOTE_IP" --user "$REMOTE_USER" --port 22
+python -m sentinel host test "$MACHINE"
+python -m sentinel gui
+```
+
+Select the machine on **Home**. Check that the container names match `docker ps -a` on B. Choose **Monitor only** for live diagnoses. **Recovery reports** and **Event log** follow the machine selection. Saved tickets remain available during outages. Stop monitoring before changing mode. GUI monitoring lasts until stopped or until the GUI server exits.
+
+For CLI monitoring, stop the GUI watcher for that destination first. Repeat `--host` to monitor multiple registered machines. Press Ctrl+C before running history commands in that terminal.
+
+```bash
+python -m sentinel watch --host lab
+python -m sentinel watch --host ubuntu-laptop --host lab
+python -m sentinel history --host lab
+python -m sentinel history --host local
+```
+
+To remove a registration, stop its watchers and run `sentinel host remove lab`. Removing the registration keeps saved history in SQLite. Registering the name again assigns a new machine ID.
+
+## Try a restart
+
+Use a disposable Docker environment. On **Home**, select the SSH machine. Leave monitoring off for the manual test. Run this on the selected machine:
+
+```bash
+docker run -d --network none --name manual-demo alpine:3.21 sh -c 'if [ ! -e /once ]; then touch /once; exit 1; fi; exec sleep 300'
+```
+
+The first run exits deliberately. Click **Refresh**, choose **Restart** and confirm the machine and container. Sentinel checks the engine and container identity, starts the exited container, then verifies its state for four seconds. Open **Recovery reports** to see the result.
+
+For automatic recovery, choose **Monitor + auto-restart** on an isolated demo machine. This enables recovery for eligible crashes across the selected machine. Wait for **watching**, then run on that machine:
+
+```bash
+docker run -d --network none --name auto-demo alpine:3.21 sh -c 'if [ ! -e /once ]; then touch /once; sleep 4; exit 1; fi; exec sleep 300'
+docker ps -a --filter name=demo
+```
+
+After ten seconds, refresh and check the ticket and action. Each demo creates a marker on the first run so the second start stays up for five minutes. Automatic mode allows one attempt per container ID per monitoring session. Docker-managed restart policies and auto-removed containers are skipped. To finish, stop monitoring and remove only these examples:
+
+```bash
+docker rm -f manual-demo auto-demo
+```
+
+See [GUI controls and API](docs/GUI.md#remote-recovery) and [local failure scenarios](docs/DEMO.md).
+
+## Laptop connectivity demos
+
+On Ubuntu, complete the SSH setup above with `127.0.0.1` and the registration
+name `ubuntu-laptop`. In the project terminal, add a second destination on
+an unused port. Skip the registration if it already exists.
+
+```bash
+python -m sentinel host add offline-demo 127.0.0.1 --port 22222 --user "$USER"
+python -m sentinel watch --host ubuntu-laptop --host offline-demo
+```
+
+While the second connection retries, run this in another terminal:
+
+```bash
+docker run --rm --name office-demo alpine:3.21 sh -c 'sleep 5; echo "Demo failure"; exit 1'
+```
+
+Wait for the laptop ticket, then stop the watcher with Ctrl+C. Compare
+`sentinel history --host ubuntu-laptop` with `sentinel history --host offline-demo`.
+Only the first should gain a ticket. This checks isolation during an outage.
+
+### Reconnect demo on Ubuntu
+
+Use the existing `offline-demo` registration on port 22222. Watch it alone
+for this test because the SSH forward below reaches the same Docker Engine
+as `ubuntu-laptop`. In terminal 1 start the watcher and wait for the outage:
+
+```bash
+python -m sentinel watch --host offline-demo
+```
+
+In terminal 2 forward a loopback-only port to your existing SSH server.
+Leave this command running. A successful forward normally stays quiet.
+
+```bash
+ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:22222:127.0.0.1:22 "$USER@127.0.0.1"
+```
+
+In terminal 3 verify the host key for the new port against the laptop's
+fingerprint before accepting it. Then trigger a failure after terminal 1
+prints the back-online and watching messages. Retries start at 30 seconds
+and double to a maximum of five minutes.
+
+```bash
+sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+ssh -p 22222 "$USER@127.0.0.1" 'echo connected'
+docker run --rm --name reconnect-demo alpine:3.21 sh -c 'sleep 5; exit 1'
+python -m sentinel history --host offline-demo
+```
+
+After the ticket appears, press Ctrl+C in terminal 2. Expect a new outage
+warning in terminal 1. Stop the watcher there with Ctrl+C. The temporary
+forward ends with terminal 2's SSH command.
+
+### Verify two independent Docker Engines
+
+Use a second Linux VM or server with SSH socket forwarding, Docker access and
+a verified host key. Register it as `lab` using the laptop connection instructions.
+Stop other Sentinel watchers during this check. Run `docker pull alpine:3.21`
+on each machine first. From the checkout with the virtual environment active:
+
+```bash
+python -m sentinel host test lab
+python -m demos.two_engines ubuntu-laptop lab
+python -m demos.recovery ubuntu-laptop lab  # restart on lab and verify isolation
+```
+
+The demo checks both Engine IDs before creating containers. The laptop and
+its port 22222 forward share an ID, so that pair will be rejected. Once both
+watchers subscribe, the demo runs a disposable container with the same random
+name on each engine. The first exits with code 1 and the second with code 2.
+A pass requires two tickets with the correct machine IDs and exit codes.
+The watcher stops automatically and the tickets remain in history.
+
+The recovery demo starts the exited example on lab, verifies the first machine
+stayed stopped, checks the action history and removes its example containers.
+For the final live check, keep one watcher active on each machine, temporarily
+disconnect the lab network and verify that the first machine still receives
+events. Reconnect lab and wait for the online message before the next crash.
+
+## Troubleshooting
+
+| Symptom | What to check |
 |---|---|
-| Delete `COPY config.txt .` | Dockerfile step REMOVED: `COPY config.txt .` |
-| Change `CMD` to `["sh", "app2.sh"]` | Start command changed from `sh app.sh` to `sh app2.sh` |
-| Keep the Dockerfile, change the last line of `app.sh` to `exit 1` | Same step, but the copied files changed: `COPY app.sh .`, so the bug is in the code change |
+| `python` missing or `host` is an invalid command | From the checkout run `source .venv/bin/activate` and `python -m sentinel --help`. Try `.venv/bin/python -m sentinel host list` directly. |
+| SSH agent refused a key | Run `ssh-add -l`, load your chosen key with `ssh-add ~/.ssh/sentinel_demo` and repeat `sentinel host test NAME`. A warning followed by a successful test means another key worked. |
+| SSH works but the GUI says Offline | Check the account can run Docker without sudo on B, the socket is at `/var/run/docker.sock`, and SSH permits Unix socket forwarding. Restart the GUI from the terminal containing your agent. |
+| Port refused or connection timed out | Check B's SSH service, address and port. Verify the host key for the exact address and port. Watchers retry after 30 seconds, doubling to five minutes. |
+| No new tickets | Start monitoring before reproducing the failure. Check the selected machine, including `local` versus a loopback registration. |
+| No Restart button | Use an SSH destination with an exited container, stop monitor-only mode and check whether the GUI was launched with `--no-recover`. |
+| Logs unavailable | Repeat the example without `--rm` so Docker retains the container. |
+| GUI requests a private link | Open the full URL from the active server terminal. Use `--port 8766` if needed. |
 
-### Show the saved history
+## Settings and data
 
-```bash
-sentinel history -n 3
-```
+No configuration file is required. Optionally copy [.env.example](.env.example)
+to `.env` in the launch directory and configure local notifications. The
+terminal environment takes precedence. Keep webhook URLs, tokens and keys private.
+Set `SENTINEL_DB` to an absolute file path to use a separate demo database.
+Use the same database in each terminal that shares registrations or history.
 
-### Backup if anything fails live
+### Command reference
 
-```bash
-sentinel demo
-```
-
-### After the demo
-
-```bash
-docker rm -f demo-app
-```
-Restore `Dockerfile` and `app.sh` to their original versions.
-
-### Rules for a smooth demo
-
-- Start `sentinel watch` **before** the first `docker run`.
-- Wait **15 seconds** after the first run, so it's saved as "good".
-- Always use the **same** `--name demo-app`.
-
----
-
-## 7. Troubleshooting
-
-| Problem | Fix |
+| Command | Purpose |
 |---|---|
-| `Could not connect to Docker` | Start Docker: `sudo systemctl start docker`. On Linux, check you are in the `docker` group. |
-| `sentinel: command not found` | Activate the virtual environment first: `source sentinelenv/bin/activate` |
-| `Cannot connect to the Docker daemon at unix:///.../sentinel.sock` | An old setting is left in this terminal: run `unset DOCKER_HOST` |
-| Ticket appears, but without "what changed" | The first run did not run for 15 s while `sentinel watch` was running, or the container name was different. |
+| `sentinel test --no-images --no-test FOLDER` | Inspect Dockerfiles offline without pulling or testing image suggestions. Use `sentinel test --help` for more options. |
+| `sentinel notify-test` | Send a test pop-up and a test webhook message |
+| `sentinel gui [--start] [--no-recover] [--port N] [--no-browser]` | The graphical interface |
+| `sentinel build [docker build options] FOLDER` | `docker build` that offers a fix when an image in the Dockerfile does not exist (for example `FROM pyhon`) |
+| `sentinel compose up\|build\|create\|pull [options]` | `docker compose` that offers the nearest real images for a missing one and explains a failure by service |
+| `sentinel check-source [FOLDER]` | Check the image names in your Dockerfile and compose files before building |
+| `sentinel try-image IMAGE --container NAME [--replace]` | Test a new image next to the running container before using it ([details](sentinel/WHAT_IT_HANDLES.md)) |
+| `sentinel db check` / `backup` / `prune --days N` / `truncate --all` | Look after the database ([docs/database.md](docs/database.md)) |
 
----
+Tickets are stored in `~/.docker-sentinel/sentinel.db` (Windows: `%LOCALAPPDATA%\\DockerSentinel`) and kept until you remove them.
 
-## 8. Limitations (current version)
+### Alerts
 
-- The **first run** of an app has nothing to compare with, so only the base rules apply.
-- Containers started with `--rm` may be deleted before their logs can be read.
-- `sentinel check` cannot tell a crash from a container you stopped yourself long ago. Only `watch` can.
-- It sees container settings and build steps, **not your source code**. It can say "`app.sh` changed", but not which line.
+- **Desktop pop-ups** (Linux, needs `notify-send`): on by default. Turn them off in **Settings** or with `SENTINEL_DESKTOP=0`.
+- **Webhook:** set the address in **Settings** or with `WEBHOOK_URL`. Alerts are saved in the database first, retried for up to 24 hours when the receiver is unreachable, and each carries an `id` (delivery is at least once).
 
-## 9. Roadmap
+Upgrading from 0.5: desktop pop-ups and the webhook are now the only alert channels. The `sentinel users` and `sentinel web` commands were removed, and saved alert recipients are deleted from the database.
 
-1. **Hardening:** reconnect when Docker restarts, plus a test for every rule
-2. **Terminal dashboard (TUI):** a live list of containers and tickets
-3. **Desktop notifications** and auto-start in the background
-4. **Cross-container root cause:** "`api` failed because `db` crashed first"
-5. **Small ML model** for errors the rules do not recognize
+### Fixing a broken start command
+
+When a start command cannot run (a spelling mistake or a wrong file name), Sentinel tries a fix on a throwaway copy of the container first:
+
+- **The command from the last good run** is applied automatically if the copy works.
+- **A guess** from a similar name (`slep` → `sleep`, `ap.py` → `app.py`) is only reported.
+
+The **Source fixes** page then shows the wrong line in your Dockerfile or compose file. **Apply and rebuild** changes that line, builds a new image, tests it and replaces the container, keeping a backup of the file and the old container.
+
+**What it handles:** which failures it fixes by itself and which it only reports: [sentinel/WHAT_IT_HANDLES.md](sentinel/WHAT_IT_HANDLES.md).
+
+## Architecture
+
+The React interface calls a token-protected Python API on laptop A. Local
+monitoring uses the Docker SDK and optional Ansible playbooks. Each SSH watcher
+uses its own socket forward and event stream. Evidence, snapshots, diagnoses
+and recovery actions are stored in SQLite on A with the machine ID.
+
+| Area | Location |
+|---|---|
+| CLI, registry, SSH sessions | [cli.py](sentinel/cli.py), [hosts.py](sentinel/hosts.py), [remote.py](sentinel/remote.py) |
+| Detection and diagnosis | [monitoring](sentinel/monitoring/), [diagnosis](sentinel/diagnosis/) |
+| Local playbooks and SSH restart | [recovery](sentinel/recovery/), [remote restart](sentinel/recovery/remote.py) |
+| Storage, GUI and API | [database](docs/database.md), [interface](sentinel/interface/), [React source](frontend/src/) |
+
+## Development
+
+From the repository root with the virtual environment active:
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pip install -e .
+python -m pytest tests/test_hosts.py -q
+python -m pytest
+```
+
+Allow local loopback sockets for API and webhook tests. For frontend changes,
+use Node 22.14 or a compatible recent Node release with npm:
+
+```bash
+cd frontend
+npm ci
+npm test
+npm run build
+cd ..
+python -m sentinel gui
+```
+
+Commit the generated `sentinel/interface/static/` files with the React changes.
+For live editing, start `sentinel gui --no-browser --port 8765` in one terminal.
+In another, run `cd frontend` and `npm run dev`. Append the GUI's private
+`#token=…` fragment to the Vite address in your own browser. See the
+[frontend guide](frontend/README.md) for details.
+
+## License
+
+[MIT](LICENSE)

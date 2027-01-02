@@ -1,0 +1,24 @@
+
+- name: "DockerSentinel - pull image again"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: "Pull {{ image_reference }} (up to 3 tries, 15 seconds apart)"
+      community.docker.docker_image:
+        name: "{{ image_reference }}"
+        source: pull
+        force_source: true
+      register: pull_result
+      retries: 3
+      delay: 15
+      until: pull_result is succeeded
+
+    - name: "Start {{ container_name }}"
+      community.docker.docker_container:
+        name: "{{ container_name }}"
+        image: "{{ container_image }}"
+        image_name_mismatch: ignore
+        state: started
+        restart: true
+        container_default_behavior: no_defaults
