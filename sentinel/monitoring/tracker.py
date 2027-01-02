@@ -85,12 +85,15 @@ def is_running_well(state):
     return True
 
 
-def promote_candidates(client, *, host_id="local"):
+def promote_candidates(client, *, host_id="local", keep_images=None):
     """
     Called every few seconds: candidates that have been running well for
-    GOOD_AFTER_SECONDS become "good".
+    GOOD_AFTER_SECONDS become "good". Tagging good images stays off for
+    read-only remote monitoring unless keep_images=True.
     """
     now = datetime.now()
+    if keep_images is None:
+        keep_images = host_id == "local"
 
     for candidate in store.list_candidates(host_id=host_id):
         started = datetime.fromisoformat(candidate["taken_at"])
@@ -110,8 +113,8 @@ def promote_candidates(client, *, host_id="local"):
 
         if is_running_well(state):
             store.mark_snapshot(container_id, "good", host_id=host_id)
-            if host_id == "local":
-                keep_good_image(client, candidate["app_key"], container.attrs["Image"])
+            if keep_images:
+                keep_good_image(client, candidate["app_key"], container.attrs["Image"], host_id=host_id)
         elif not state["Running"]:
             record_exit(container_id, state["ExitCode"], host_id=host_id)
 
@@ -119,23 +122,47 @@ def promote_candidates(client, *, host_id="local"):
 GOOD_IMAGE_REPOSITORY = "sentinel-good"
 
 
-def good_image_tag(app_key):
+def good_image_tag(app_key, image_id=""):
     """
-    "name:demo-app" -> "name-demo-app" (Docker tags allow only [A-Za-z0-9_.-]).
+    "name:demo-app" -> "name-demo-app" (or "name-demo-app-4c2723012659" when `image_id` is given).
+    Docker tags allow only [A-Za-z0-9_.-] and at most 128 characters.
     """
-    tag = re.sub(r"[^A-Za-z0-9_.-]", "-", app_key).strip(".-")[:128]
-    return tag or "app"
+    tag = re.sub(r"[^A-Za-z0-9_.-]", "-", app_key).strip(".-")[:128] or "app"
+    if not image_id:
+        return tag
+    short = image_id.split(":")[-1][:12]
+    suffix = "-" + short
+    return (tag[:128 - len(suffix)].strip(".-") or "app") + suffix
 
 
-def keep_good_image(client, app_key, image_id):
+def keep_good_image(client, app_key, image_id, *, host_id="local"):
     """
-    Tag the image of a good run as sentinel-good:<app> so it can still be rolled back to after the user rebuilds the
-    same tag (the containerd image store deletes the old untagged image at once). One copy per app is kept.
+    Tag each good image as sentinel-good:<app>-<short-id> so previous working versions stay available for rollback
+    even after the user rebuilds the same tag (Docker's containerd store otherwise deletes untagged images).
+    Keeps up to store.keep_good_versions() distinct good images per app per host and untags older Sentinel-only tags.
     """
     try:
-        client.images.get(image_id).tag(GOOD_IMAGE_REPOSITORY, good_image_tag(app_key))
+        client.images.get(image_id).tag(GOOD_IMAGE_REPOSITORY, good_image_tag(app_key, image_id))
     except Exception as error:
         print("[tracker] could not keep the good image of " + app_key + " (" + type(error).__name__ + ").")
+        return
+
+    try:
+        keep = store.keep_good_versions()
+        versions = store.list_good_snapshots(app_key, host_id=host_id, limit=200)
+        keep_ids = {item["image_id"] for item in versions[:keep]}
+        keep_ids.add(image_id)
+        for old in versions[keep:]:
+            old_id = old["image_id"]
+            if old_id in keep_ids:
+                continue
+            ref = GOOD_IMAGE_REPOSITORY + ":" + good_image_tag(app_key, old_id)
+            try:
+                client.images.remove(ref, force=False)
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 def find_changes(evidence, *, host_id="local"):
@@ -173,13 +200,13 @@ def load_runs(evidence, *, host_id="local"):
     return good, redact_snapshot(data)
 
 
-def change_analysis(evidence):
+def change_analysis(evidence, *, host_id="local"):
     """
     For the recovery decision: the ranked changes since the last good run
     (rebuild noise removed) and the image ID of that good run.
     Returns ([], None) when there is no good run to compare with.
     """
-    good, data = load_runs(evidence)
+    good, data = load_runs(evidence, host_id=host_id)
     if good is None:
         return [], None
 
@@ -189,11 +216,11 @@ def change_analysis(evidence):
     return ranked, good["data"].get("image.id")
 
 
-def version_match(evidence):
+def version_match(evidence, *, host_id="local"):
     """How alike the failing version and the last good one are (0 to 100), or None."""
     if "app_key" not in evidence:
         return None
-    good, data = load_runs(evidence)
+    good, data = load_runs(evidence, host_id=host_id)
     return None if good is None else changes.similarity(good["data"], data)
 
 
